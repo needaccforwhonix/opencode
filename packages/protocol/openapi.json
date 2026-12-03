@@ -10614,6 +10614,7 @@
                     "session.tool.input.delta",
                     "session.tool.input.ended",
                     "session.tool.called",
+                    "session.tool.durable",
                     "session.tool.progress",
                     "session.tool.success",
                     "session.tool.failed",
@@ -10727,6 +10728,7 @@
                           "session.tool.input.delta",
                           "session.tool.input.ended",
                           "session.tool.called",
+                          "session.tool.durable",
                           "session.tool.progress",
                           "session.tool.success",
                           "session.tool.failed",
@@ -23634,6 +23636,9 @@
           },
           {
             "$ref": "#/components/schemas/Job.CodeMode"
+          },
+          {
+            "$ref": "#/components/schemas/Job.Tool"
           }
         ]
       },
@@ -23724,6 +23729,35 @@
           }
         },
         "required": ["started"],
+        "additionalProperties": false
+      },
+      "Job.Tool": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["tool"]
+          },
+          "id": {
+            "type": "string"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Job.Status"
+          },
+          "title": {
+            "type": "string"
+          },
+          "time": {
+            "$ref": "#/components/schemas/Job.Time"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": ["kind", "id", "sessionID", "status", "time", "tool"],
         "additionalProperties": false
       },
       "Job.Video": {
@@ -26728,6 +26762,9 @@
             "$ref": "#/components/schemas/session.tool.called"
           },
           {
+            "$ref": "#/components/schemas/session.tool.durable"
+          },
+          {
             "$ref": "#/components/schemas/session.tool.success"
           },
           {
@@ -28023,7 +28060,8 @@
           },
           "metadata": {
             "type": "object"
-          }
+          },
+          "data": {}
         },
         "required": ["status", "input", "metadata"],
         "additionalProperties": false
@@ -29418,6 +29456,9 @@
           },
           {
             "$ref": "#/components/schemas/session.tool.called"
+          },
+          {
+            "$ref": "#/components/schemas/session.tool.durable"
           },
           {
             "$ref": "#/components/schemas/session.tool.progress"
@@ -33994,6 +34035,62 @@
               }
             },
             "required": ["sessionID", "assistantMessageID", "id", "input", "executed"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "created", "type", "durable", "data"],
+        "additionalProperties": false
+      },
+      "session.tool.durable": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.tool.durable"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Event.Seq"
+              },
+              "version": {
+                "$ref": "#/components/schemas/Event.VersionEncoded_c77c5abcb68d"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "assistantMessageID": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              },
+              "id": {
+                "type": "string"
+              },
+              "data": {}
+            },
+            "required": ["sessionID", "assistantMessageID", "id", "data"],
             "additionalProperties": false
           }
         },
