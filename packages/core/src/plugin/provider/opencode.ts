@@ -1,5 +1,4 @@
-import { isDeepStrictEqual } from "node:util"
-import { Duration, Effect, Equal, FiberHandle, Option, Schema, Scope, Semaphore, Stream } from "effect"
+import { Duration, Effect, Equal, FiberHandle, Option, Random, Schema, Scope, Semaphore, Stream } from "effect"
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionHttpResponse } from "@opencode/plugin/effect/session"
@@ -20,6 +19,7 @@ import { ConfigProviderPlugin } from "../../config/plugin/provider.js"
 import { SkillFile } from "../../config/plugin/skill-file.js"
 import { ConsoleAccess } from "../../console-access.js"
 import { Credential } from "../../credential.js"
+import { Flag } from "../../flag.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Integration } from "../../integration.js"
 import { IntegrationConnection } from "../../integration/connection.js"
@@ -29,10 +29,14 @@ import { SharedCache } from "../../shared-cache.js"
 import { Skill } from "../../skill.js"
 import { SkillDiscovery } from "../../skill/discovery.js"
 import { WebSearch } from "../../websearch.js"
+import { OpencodeArtifacts } from "./opencode-artifacts.js"
+import { OpencodeWatches } from "./opencode-watches.js"
 import { ProviderRefresh } from "./refresh.js"
 
 const clientID = "opencode-cli"
 const methodID = Integration.MethodID.make("device")
+const pollInterval = Duration.minutes(5)
+const pollJitter = Duration.minutes(1)
 const Device = Schema.Struct({
   device_code: Schema.String,
   user_code: Schema.String,
@@ -63,6 +67,8 @@ const Unauthorized = Schema.Struct({ _tag: Schema.Literal("Unauthorized") })
 const ConsoleInstructions = Schema.Struct({
   instructions: Schema.Array(Schema.Struct({ id: Schema.String, content: Schema.String })),
 })
+/** The `GET /api/v2/config` response header Console sends while the caller has workspace instructions and skills. */
+const listsHeader = "x-opencode-instructions-skills"
 const ConsoleSkills = Schema.Struct({
   skills: Schema.Array(Schema.Struct({ slug: Schema.String, version: Schema.String })),
 })
@@ -71,6 +77,10 @@ const SkillBundle = Schema.Struct({
   files: Schema.Array(Schema.Struct({ path: Schema.String, content: Schema.String })),
 })
 type ConsoleSkill = { readonly skill: Skill.Info; readonly files: Record<string, string> }
+type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>> & {
+  readonly instructions: (typeof ConsoleInstructions.Type)["instructions"]
+  readonly skills: (typeof ConsoleSkills.Type)["skills"]
+}
 const signedOutMessage = "Reconnect OpenCode Console to continue"
 const ssoMessage = (organization: string | undefined) =>
   `Sign in with SSO again to use ${organization ?? "your OpenCode Console organization"}`
@@ -97,7 +107,7 @@ function oauth(http: HttpClient.HttpClient) {
     method: {
       id: methodID,
       type: "oauth",
-      label: "OpenCode Console account",
+      label: "OpenCode account",
       form: [
         {
           key: "server",
@@ -174,6 +184,7 @@ export const OpencodePlugin = define<
   | HttpClient.HttpClient
   | Bus.Service
   | Config.Service
+  | Flag.Service
   | InstructionDiscovery.Service
   | SharedCache.Service
   | Skill.Service
@@ -187,6 +198,7 @@ export const OpencodePlugin = define<
     // and whether it evaluates the policies it is being sent.
     const http = HttpClient.mapRequest(client, HttpClientRequest.setHeader("User-Agent", App.useragent(ctx.app)))
     const config = yield* Config.Service
+    const flags = yield* Flag.Service
     const discovery = yield* InstructionDiscovery.Service
     const skills = yield* Skill.Service
     const cache = yield* SharedCache.Service
@@ -195,7 +207,7 @@ export const OpencodePlugin = define<
     type ActiveConnection = Effect.Success<ReturnType<typeof ctx.integration.connection.active>>
     let snapshot: {
       // The Console's regular OpenCode config, merged as an integration config layer.
-      remote: Effect.Success<ReturnType<typeof fetchConfig>>
+      remote: ConsoleConfig | undefined
       connection: ActiveConnection
       organization: string | undefined
     } = { remote: undefined, connection: undefined, organization: undefined }
@@ -209,9 +221,11 @@ export const OpencodePlugin = define<
     // Status last reported for the active connection, so inference failures can name the fix.
     let reported: IntegrationConnection.Status | undefined
     let explainers: Effect.Success<ReturnType<typeof ctx.session.hook>>[] = []
+    const watches = yield* OpencodeWatches.make(ctx, http)
+    const artifacts = yield* OpencodeArtifacts.make(ctx, http)
 
     // Every project signed in to the same workspace shares one fetch, reused while it is younger than `maxAge`.
-    const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = Duration.minutes(1)) {
+    const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = pollInterval) {
       const connection = yield* ctx.integration.connection.active("opencode")
       if (!connection) {
         reported = undefined
@@ -225,9 +239,16 @@ export const OpencodePlugin = define<
         Effect.flatMap((credential) => {
           if (!credential || credential.type === "external")
             return Effect.succeed({ remote: undefined, connection, organization: undefined })
+          const workspace = workspaceKey(connection, credential)
+          // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
+          // holds back the config and its policies. `SharedCache` already logs the failure.
+          const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
+            cache
+              .get({ key: `opencode-console-${name}:${workspace}`, interval: maxAge, load })
+              .pipe(Effect.orElseSucceed((): ReadonlyArray<A> => []))
           return cache
             .get({
-              key: `opencode-console:${workspaceKey(connection, credential)}`,
+              key: `opencode-console:${workspace}`,
               interval: maxAge,
               // A sign-in error is Console's answer for this sign-in, so it is shared like a config rather than
               // replaced by the last config, as a network failure is.
@@ -241,6 +262,27 @@ export const OpencodePlugin = define<
             .pipe(
               Effect.flatMap((result) =>
                 "failed" in result ? Effect.fail(result.failed) : Effect.succeed(result.remote),
+              ),
+              Effect.flatMap((remote) =>
+                remote?.lists
+                  ? Effect.all(
+                      {
+                        instructions: list(
+                          "instructions",
+                          fetchList(http, credential, "/api/v2/instructions", ConsoleInstructions).pipe(
+                            Effect.map((body) => body?.instructions ?? []),
+                          ),
+                        ),
+                        skills: list(
+                          "skills",
+                          fetchList(http, credential, "/api/v2/skills", ConsoleSkills).pipe(
+                            Effect.map((body) => body?.skills ?? []),
+                          ),
+                        ),
+                      },
+                      { concurrency: 2 },
+                    ).pipe(Effect.map((lists): ConsoleConfig => ({ ...remote, ...lists })))
+                  : Effect.succeed(remote && { ...remote, instructions: [], skills: [] }),
               ),
               Effect.map((remote) => ({
                 remote,
@@ -269,11 +311,10 @@ export const OpencodePlugin = define<
     // while the rest of the document merges through config.
     let integrated: ConfigIntegration.Document | undefined
     const integrate = Effect.fnUntraced(function* (document: ConfigIntegration.Document | undefined) {
-      yield* config.integration?.(Integration.ID.make("opencode"), document) ?? Effect.void
-      integrated = (yield* config.entries()).find(
-        (entry): entry is ConfigIntegration.Document =>
-          entry instanceof ConfigIntegration.Document && entry.integrationID === Integration.ID.make("opencode"),
-      )
+      const result = yield* config.integration?.(Integration.ID.make("opencode"), document) ??
+        Effect.succeed({ _tag: "Cleared" as const })
+      integrated = result._tag === "Cleared" ? undefined : result.document
+      return result
     })
     // Policies and providers ride on the snapshot, so a credential switch, disconnect, or 404 replaces them too.
     const publish = Effect.fnUntraced(function* (next: typeof snapshot) {
@@ -291,14 +332,35 @@ export const OpencodePlugin = define<
           // `make` keeps only the standard config keys, so instructions and skills stay here.
           info: next.remote,
         })
-      yield* integrate(document)
-      // Managed `integration.use: deny` makes config layer a policies-only copy, which withholds instructions and
-      // skills too. Config keeps the document it holds when handed a deep-equal one, so compare by content.
-      yield* syncInstructionsAndSkills(
-        next,
-        document !== undefined && (!config.integration || isDeepStrictEqual(integrated, document)),
-      )
+      const result = yield* integrate(document)
+      const allowed = result._tag === "Applied"
+      yield* syncInstructionsAndSkills(next, allowed)
+      const watching = allowed && next.remote?.watches === true && (yield* flags.enabled("console_watches"))
+      yield* syncWatches(watching ? next.connection : undefined)
+      yield* artifacts.sync(allowed && next.remote?.artifacts === true ? next.connection : undefined, watching)
     })
+    // Watching starts when the console_watches flag is on and the Console's config says the workspace has event watches,
+    // and stops when either no longer holds.
+    const syncWatches = Effect.fnUntraced(
+      function* (connection: ActiveConnection) {
+        const credential = connection && (yield* ctx.integration.connection.resolve(connection))
+        if (!connection || !credential || credential.type === "external") return yield* watches.sync(undefined)
+        yield* watches.sync({
+          key: workspaceKey(connection, credential),
+          server: yield* normalizeServer(ConsoleAccess.server(credential)),
+          headers: ctx.integration.connection
+            .resolve(connection)
+            .pipe(
+              Effect.flatMap((current) =>
+                current && current.type !== "external"
+                  ? Effect.succeed(ConsoleAccess.headers(current))
+                  : Effect.fail(new Error("OpenCode Console is not connected")),
+              ),
+            ),
+        })
+      },
+      Effect.catch((cause) => Effect.logWarning("failed to start Console event watches", { cause })),
+    )
     const syncInstructionsAndSkills = (next: typeof snapshot, allowed: boolean) => {
       const remote = allowed ? next.remote : undefined
       instructions = (remote?.instructions ?? []).map(
@@ -402,7 +464,7 @@ export const OpencodePlugin = define<
 
     yield* ctx.integration.transform((editor) => {
       editor.update("opencode", (integration) => {
-        integration.name = "OpenCode Console"
+        integration.name = "OpenCode"
       })
       editor.method.update(oauth(http))
       editor.method.update({ integrationID: "opencode", method: { type: "key", label: "API key (service account)" } })
@@ -506,12 +568,19 @@ export const OpencodePlugin = define<
     // Console config can change independently of local credential activity, so re-fetch
     // periodically and only rebuild the catalog and search providers when the snapshot differs.
     // Only while connected: a signed-out location runs no timer and no credential lookups.
+    // Additive jitter stays >= pollInterval so SharedCache never skips a wake-up as still fresh.
     const polling = yield* FiberHandle.make<void, never>()
+    const nextPoll = Effect.gen(function* () {
+      const jitter = yield* Random.nextIntBetween(0, Duration.toMillis(pollJitter))
+      return Duration.millis(Duration.toMillis(pollInterval) + jitter)
+    })
     const poll = Effect.fnUntraced(function* () {
       if (!snapshot.connection) return yield* FiberHandle.clear(polling)
-      yield* FiberHandle.run(polling, Effect.sleep(Duration.minutes(1)).pipe(Effect.andThen(check()), Effect.forever), {
-        onlyIfMissing: true,
-      })
+      yield* FiberHandle.run(
+        polling,
+        nextPoll.pipe(Effect.flatMap(Effect.sleep), Effect.andThen(check()), Effect.forever),
+        { onlyIfMissing: true },
+      )
     })
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
     yield* poll()
@@ -519,68 +588,65 @@ export const OpencodePlugin = define<
 })
 
 function fetchConfig(http: HttpClient.HttpClient, value: Credential.Key | Credential.OAuth) {
-  // Scoped so responses whose body is never read (404, errors) are released here instead of by a GC-time abort.
-  return HttpClient.withScope(http)
-    .execute(
-      HttpClientRequest.get(`${ConsoleAccess.server(value)}/api/v2/config`).pipe(
-        HttpClientRequest.acceptJson,
-        HttpClientRequest.setHeaders(ConsoleAccess.headers(value)),
-      ),
-    )
-    .pipe(
-      Effect.flatMap((response) =>
-        Effect.gen(function* () {
-          if (response.status === 404) return undefined
-          if (response.status === 401) {
-            const body = yield* HttpClientResponse.schemaBodyJson(Unauthorized)(response).pipe(Effect.option)
-            if (Option.isSome(body)) return yield* new SignedOutError()
-          }
-          if (response.status === 403) {
-            const body = yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option)
-            if (Option.isSome(body))
-              return yield* new SsoRequiredError({
-                organization: organizationName(value),
-                url: yield* ssoUrl(ConsoleAccess.server(value), body.value.connectionId),
-              })
-          }
-          const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
-          const remote = yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)
-          // Instructions and skills have their own endpoints. A 404 (none in the workspace) or a 403 other than SSO
-          // (the sign-in may not read them) counts as empty; any other error fails the load, which keeps the last lists.
-          const list = <A>(path: string, schema: Schema.Decoder<A>) =>
-            HttpClient.withScope(http)
-              .execute(
-                HttpClientRequest.get(`${ConsoleAccess.server(value)}${path}`).pipe(
-                  HttpClientRequest.acceptJson,
-                  HttpClientRequest.setHeaders(ConsoleAccess.headers(value)),
-                ),
-              )
-              .pipe(
-                Effect.flatMap((response) =>
-                  Effect.gen(function* () {
-                    if (response.status === 404) return undefined
-                    if (
-                      response.status === 403 &&
-                      Option.isNone(yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option))
-                    )
-                      return undefined
-                    const ok = yield* HttpClientResponse.filterStatusOk(response)
-                    return yield* HttpClientResponse.schemaBodyJson(schema)(ok).pipe(
-                      Effect.orElseSucceed(() => undefined),
-                    )
-                  }),
-                ),
-              )
-          const instructions = yield* list("/api/v2/instructions", ConsoleInstructions)
-          const skills = yield* list("/api/v2/skills", ConsoleSkills)
-          return { ...remote, instructions: instructions?.instructions ?? [], skills: skills?.skills ?? [] }
-        }),
-      ),
-      Effect.scoped,
-      // A Console that accepts the connection but never answers would otherwise hold the load, including the one at
-      // startup, indefinitely. A timeout is a transient failure, which `SharedCache` retries.
-      Effect.timeout(Duration.seconds(5)),
-    )
+  return ConsoleAccess.request(http, {
+    url: `${ConsoleAccess.server(value)}/api/v2/config`,
+    headers: ConsoleAccess.headers(value),
+  }).pipe(
+    Effect.flatMap((response) =>
+      Effect.gen(function* () {
+        if (response.status === 404) return undefined
+        if (response.status === 401) {
+          const body = yield* HttpClientResponse.schemaBodyJson(Unauthorized)(response).pipe(Effect.option)
+          if (Option.isSome(body)) return yield* new SignedOutError()
+        }
+        if (response.status === 403) {
+          const body = yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option)
+          if (Option.isSome(body))
+            return yield* new SsoRequiredError({
+              organization: organizationName(value),
+              url: yield* ssoUrl(ConsoleAccess.server(value), body.value.connectionId),
+            })
+        }
+        const watches = response.headers[OpencodeWatches.header] !== undefined
+        const lists = response.headers[listsHeader] !== undefined
+        const artifacts = response.headers[OpencodeArtifacts.header] !== undefined
+        const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
+        return { ...(yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)), watches, lists, artifacts }
+      }),
+    ),
+    Effect.scoped,
+    // A Console that accepts the connection but never answers would otherwise hold the load, including the one at
+    // startup, indefinitely. A timeout is a transient failure, which `SharedCache` retries.
+    Effect.timeout(Duration.seconds(5)),
+  )
+}
+
+// A 404 (none in the workspace) or a 403 other than SSO (the sign-in may not read them) is an empty list. Any other
+// error, including a malformed body, fails so the caller keeps the last list.
+function fetchList<A>(
+  http: HttpClient.HttpClient,
+  value: Credential.Key | Credential.OAuth,
+  path: string,
+  schema: Schema.Decoder<A>,
+) {
+  return ConsoleAccess.request(http, {
+    url: `${ConsoleAccess.server(value)}${path}`,
+    headers: ConsoleAccess.headers(value),
+  }).pipe(
+    Effect.flatMap((response) =>
+      Effect.gen(function* () {
+        if (response.status === 404) return undefined
+        if (
+          response.status === 403 &&
+          Option.isNone(yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option))
+        )
+          return undefined
+        return yield* HttpClientResponse.schemaBodyJson(schema)(yield* HttpClientResponse.filterStatusOk(response))
+      }),
+    ),
+    Effect.scoped,
+    Effect.timeout(Duration.seconds(5)),
+  )
 }
 
 function ssoUrl(server: string, connectionID: string) {

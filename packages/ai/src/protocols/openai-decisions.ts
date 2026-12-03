@@ -6,6 +6,7 @@ import {
   type DecisionPart,
   type DecisionRequest,
 } from "../decision.js"
+import { Api } from "../api.js"
 import { DecisionRoute } from "../route/decision.js"
 import { Endpoint } from "../route/endpoint.js"
 import { MediaProtocol } from "../route/media-protocol.js"
@@ -72,7 +73,20 @@ const fromRequest = Effect.fn("OpenAIDecisions.fromRequest")(function* (request:
     ),
     model: request.model.id,
     input: [{ role: "user", content: yield* Effect.forEach(request.input, (part) => inputPart(request, part)) }],
-    questions: request.questions,
+    questions: request.questions.map((question) => {
+      if (question.type !== "predicate") return question
+      // Predicates have no criteria field, so what true and false mean is appended to the instructions.
+      const meanings = [
+        question.criteria?.true === undefined ? [] : [`True means: ${question.criteria.true}`],
+        question.criteria?.false === undefined ? [] : [`False means: ${question.criteria.false}`],
+      ].flat()
+      return {
+        name: question.name,
+        type: question.type,
+        instructions:
+          meanings.length === 0 ? question.instructions : `${question.instructions}\n\n${meanings.join("\n")}`,
+      }
+    }),
   }
 })
 
@@ -155,7 +169,16 @@ export const route = DecisionRoute.make({
   endpoint: Endpoint.path(PATH, { baseURL: DEFAULT_BASE_URL }),
 })
 
+/** The API any host of this format binds with its own base URL and auth. */
+export const api = Api.http({
+  name: "openai-decisions",
+  kind: "decision",
+  protocol,
+  path: PATH,
+})
+
 export const OpenAIDecisions = {
   protocol,
   route,
+  api,
 } as const
